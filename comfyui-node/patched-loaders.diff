@@ -1,0 +1,202 @@
+diff --git a/nodes/lance.py b/nodes/lance.py
+index a29b64a..eea6342 100644
+--- a/nodes/lance.py
++++ b/nodes/lance.py
+@@ -11,6 +11,7 @@ from ..data.data_utils import add_special_tokens
+ from ..modeling.lance.lance import Lance, LanceConfig
+ from ..modeling.lance.qwen2_navit import Qwen2ForCausalLM
+ from ..modeling.qwen2.tokenization_qwen2_fast import Qwen2Tokenizer
++from .nvfp4 import is_nvfp4_file, load_nvfp4_glue
+ 
+ 
+ class LanceLoader:
+@@ -71,13 +72,16 @@ class LanceLoader:
+             training_args=inference_args,
+         )
+ 
+-        ckpt = comfy.utils.load_torch_file(ckpt_path)
+-        glue_sd = {
+-            k: v
+-            for k, v in ckpt.items()
+-            if not k.startswith(("language_model.", "vit_model.")) and k != "latent_pos_embed.pos_embed"
+-        }
+-        missing, unexpected = lance.load_state_dict(glue_sd, strict=False)
++        if is_nvfp4_file(ckpt_path):
++            missing, unexpected = load_nvfp4_glue(lance, ckpt_path)
++        else:
++            ckpt = comfy.utils.load_torch_file(ckpt_path)
++            glue_sd = {
++                k: v
++                for k, v in ckpt.items()
++                if not k.startswith(("language_model.", "vit_model.")) and k != "latent_pos_embed.pos_embed"
++            }
++            missing, unexpected = lance.load_state_dict(glue_sd, strict=False)
+         if missing or unexpected:
+             logging.warning(
+                 "[Lance Main Loader] state_dict mismatch: missing=%d unexpected=%d %s",
+diff --git a/nodes/qwen_causal_lm.py b/nodes/qwen_causal_lm.py
+index 51bb85d..9055c75 100644
+--- a/nodes/qwen_causal_lm.py
++++ b/nodes/qwen_causal_lm.py
+@@ -4,12 +4,14 @@ import os.path as osp
+ import comfy.model_management as mm
+ import comfy.model_patcher
+ import comfy.ops
++import comfy.storage
+ import comfy.utils
+ import torch
+ 
+ from ..config.config_factory import InferenceArguments, ModelArguments
+ from ..modeling.lance.qwen2_navit import Qwen2ForCausalLM
+ from ..modeling.qwen2.modeling_qwen2 import Qwen2Config
++from .nvfp4 import is_nvfp4_checkpoint, load_nvfp4_language_model
+ 
+ 
+ def _swap_to_manual_cast(module: torch.nn.Module):
+@@ -60,6 +62,7 @@ class Qwen2CausalLMLoader:
+ 
+     def load(self, ckpt_dir: str, model_args: ModelArguments, inference_args: InferenceArguments, low_memory: bool):
+         ckpt_path = osp.join(ckpt_dir, "model.safetensors")
++        quantized = is_nvfp4_checkpoint(ckpt_dir)
+         llm_config: Qwen2Config = Qwen2Config.from_json_file(osp.join(ckpt_dir, "llm_config.json"))
+ 
+         llm_config.layer_module = model_args.layer_module
+@@ -71,7 +74,7 @@ class Qwen2CausalLMLoader:
+         llm_config.freeze_und = inference_args.freeze_und
+         llm_config.apply_qwen_2_5_vl_pos_emb = inference_args.apply_qwen_2_5_vl_pos_emb
+ 
+-        if low_memory:
++        if low_memory or quantized:
+             with torch.device("meta"):
+                 language_model = Qwen2ForCausalLM(llm_config)
+         else:
+@@ -93,9 +96,16 @@ class Qwen2CausalLMLoader:
+             language_model,
+             load_device=mm.get_torch_device(),
+             offload_device=mm.unet_offload_device(),
++            fast_disk=comfy.storage.model_fast_disk([ckpt_path]),
+         )
+         patcher.set_model_compute_dtype(torch.bfloat16)
+ 
++        if quantized:
++            load_nvfp4_language_model(language_model, ckpt_dir, mm.unet_offload_device())
++            # meta init leaves the non-persistent rope buffer on meta, rebuild it
++            language_model.model.rotary_emb = type(language_model.model.rotary_emb)(config=llm_config)
++            return ({"patcher": patcher, "module": language_model},)
++
+         ckpt = comfy.utils.load_torch_file(ckpt_path)
+         # remap ckpt because lang model is fused together with lance
+         prefix = "language_model."
+diff --git a/nodes/vae.py b/nodes/vae.py
+index 69de16c..ec11797 100644
+--- a/nodes/vae.py
++++ b/nodes/vae.py
+@@ -5,6 +5,38 @@ from comfy.sd import VAE
+ from ..constants import LATENT_FORMAT
+ 
+ 
++class LazyWANVAE:
++    def __init__(self, ckpt_path):
++        self.ckpt_path = ckpt_path
++        self.crop_input = False
++        self._vae = None
++
++    def _load(self):
++        if self._vae is None:
++            sd = comfy.utils.load_torch_file(self.ckpt_path)
++            vae = VAE(sd=sd)
++            vae.throw_exception_if_invalid()
++            vae.crop_input = self.crop_input
++            self._vae = vae
++        return self._vae
++
++    @property
++    def vae_dtype(self):
++        return self._load().vae_dtype
++
++    def __getattr__(self, name):
++        # 其余属性（first_stage_model / vae_output_dtype 等）统一委托给真正的 VAE
++        if name.startswith("_") or name == "ckpt_path":
++            raise AttributeError(name)
++        return getattr(self._load(), name)
++
++    def encode(self, *args, **kwargs):
++        return self._load().encode(*args, **kwargs)
++
++    def decode(self, *args, **kwargs):
++        return self._load().decode(*args, **kwargs)
++
++
+ class WANVAELoader:
+     CATEGORY = "Lance"
+     RETURN_TYPES = ("VAE",)
+@@ -19,10 +51,7 @@ class WANVAELoader:
+         }
+ 
+     def load(self, ckpt_path):
+-        sd = comfy.utils.load_torch_file(ckpt_path)
+-        vae = VAE(sd=sd)
+-        vae.throw_exception_if_invalid()
+-        return (vae,)
++        return (LazyWANVAE(ckpt_path),)
+ 
+ 
+ class ComfyVAEAdapter:
+@@ -38,5 +67,5 @@ class ComfyVAEAdapter:
+             pixels = (x.movedim(0, -1).unsqueeze(0) + 1.0) / 2.0  # -> [1,T,H,W,C] in [0,1]
+             z = self.vae.encode(pixels)  # [1,48,t,h,w] raw; comfy stages + tiles on OOM
+             z = LATENT_FORMAT.process_in(z)  # (z - mean) / std, matching Lance's normalization
+-            latents.append(z.squeeze(0).movedim(0, -1).to(device=x.device, dtype=self.vae.vae_dtype))  # [t,h,w,48]
++            latents.append(z.squeeze(0).movedim(0, -1).to(device=x.device, dtype=getattr(self.vae, "vae_dtype", torch.bfloat16)))  # [t,h,w,48]
+         return latents
+diff --git a/nodes/vit.py b/nodes/vit.py
+index 28b1b9e..a926586 100644
+--- a/nodes/vit.py
++++ b/nodes/vit.py
+@@ -4,11 +4,14 @@ import os.path as osp
+ import comfy.model_management as mm
+ import comfy.model_patcher
+ import comfy.ops
++import comfy.storage
+ import comfy.utils
+ import torch
+ from comfy.text_encoders.qwen_vl import Qwen2VLVisionTransformer
+ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLVisionConfig
+ 
++from .nvfp4 import is_nvfp4_file, load_nvfp4_vit
++
+ 
+ class LanceQwen2VLViT(Qwen2VLVisionTransformer):
+     # fix for incompatible func signature
+@@ -32,6 +35,7 @@ class VitLoader:
+     def load(self, ckpt_dir: str):
+         ckpt_path = osp.join(ckpt_dir, "vit.safetensors")
+         vit_config = Qwen2_5_VLVisionConfig.from_pretrained(ckpt_dir)
++        quantized = is_nvfp4_file(ckpt_path)
+ 
+         vit = LanceQwen2VLViT(
+             hidden_size=vit_config.hidden_size,
+@@ -43,7 +47,7 @@ class VitLoader:
+             temporal_patch_size=vit_config.temporal_patch_size,
+             spatial_merge_size=vit_config.spatial_merge_size,
+             window_size=vit_config.window_size,
+-            device=mm.unet_offload_device(),
++            device=torch.device("meta") if quantized else mm.unet_offload_device(),
+             dtype=torch.bfloat16,
+             ops=comfy.ops.manual_cast,
+         )
+@@ -53,9 +57,14 @@ class VitLoader:
+             vit,
+             load_device=mm.get_torch_device(),
+             offload_device=mm.unet_offload_device(),
++            fast_disk=comfy.storage.model_fast_disk([ckpt_path]),
+         )
+         patcher.set_model_compute_dtype(torch.bfloat16)
+ 
++        if quantized:
++            load_nvfp4_vit(vit, ckpt_path, mm.unet_offload_device())
++            return ({"patcher": patcher, "module": vit}, vit_config)
++
+         ckpt = comfy.utils.load_torch_file(ckpt_path)
+         missing, unexpected = vit.load_state_dict(ckpt, strict=False, assign=patcher.is_dynamic())
+         if missing or unexpected:

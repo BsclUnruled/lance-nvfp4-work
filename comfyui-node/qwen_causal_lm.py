@@ -1,0 +1,129 @@
+import logging
+import os.path as osp
+
+import comfy.model_management as mm
+import comfy.model_patcher
+import comfy.ops
+import comfy.storage
+import comfy.utils
+import torch
+
+from ..config.config_factory import InferenceArguments, ModelArguments
+from ..modeling.lance.qwen2_navit import Qwen2ForCausalLM
+from ..modeling.qwen2.modeling_qwen2 import Qwen2Config
+from .nvfp4 import is_nvfp4_checkpoint, load_nvfp4_language_model
+
+
+def _swap_to_manual_cast(module: torch.nn.Module):
+    for name, child in list(module.named_children()):
+        if isinstance(child, torch.nn.Linear):
+            new = comfy.ops.manual_cast.Linear(
+                child.in_features,
+                child.out_features,
+                bias=child.bias is not None,
+                device=torch.device("meta"),
+                dtype=child.weight.dtype,
+            )
+            new.weight = child.weight
+            if child.bias is not None:
+                new.bias = child.bias
+            setattr(module, name, new)
+
+        elif isinstance(child, torch.nn.Embedding):
+            new = comfy.ops.manual_cast.Embedding(
+                child.num_embeddings,
+                child.embedding_dim,
+                padding_idx=child.padding_idx,
+                device=torch.device("meta"),
+                dtype=child.weight.dtype,
+            )
+            new.weight = child.weight
+            setattr(module, name, new)
+
+        else:
+            _swap_to_manual_cast(child)
+
+
+class Qwen2CausalLMLoader:
+    CATEGORY = "Lance"
+    RETURN_TYPES = ("QWEN_2_CAUSAL_LM",)
+    FUNCTION = "load"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "ckpt_dir": ("STRING",),
+                "model_args": ("MODEL_ARGS",),
+                "inference_args": ("INFERENCE_ARGS",),
+                "low_memory": ("BOOLEAN", {"default": False}),
+            }
+        }
+
+    def load(self, ckpt_dir: str, model_args: ModelArguments, inference_args: InferenceArguments, low_memory: bool):
+        ckpt_path = osp.join(ckpt_dir, "model.safetensors")
+        quantized = is_nvfp4_checkpoint(ckpt_dir)
+        llm_config: Qwen2Config = Qwen2Config.from_json_file(osp.join(ckpt_dir, "llm_config.json"))
+
+        llm_config.layer_module = model_args.layer_module
+        llm_config.qk_norm = model_args.llm_qk_norm
+        llm_config.qk_norm_und = model_args.llm_qk_norm_und
+        llm_config.qk_norm_gen = model_args.llm_qk_norm_gen
+
+        llm_config.tie_word_embeddings = model_args.tie_word_embeddings
+        llm_config.freeze_und = inference_args.freeze_und
+        llm_config.apply_qwen_2_5_vl_pos_emb = inference_args.apply_qwen_2_5_vl_pos_emb
+
+        if low_memory or quantized:
+            with torch.device("meta"):
+                language_model = Qwen2ForCausalLM(llm_config)
+        else:
+            default_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+
+            try:
+                language_model = Qwen2ForCausalLM(llm_config)
+            finally:
+                torch.set_default_dtype(default_dtype)
+
+        if inference_args.copy_init_moe:
+            language_model.init_moe()
+
+        language_model.eval()
+
+        _swap_to_manual_cast(language_model)
+        patcher = comfy.model_patcher.CoreModelPatcher(
+            language_model,
+            load_device=mm.get_torch_device(),
+            offload_device=mm.unet_offload_device(),
+            fast_disk=comfy.storage.model_fast_disk([ckpt_path]),
+        )
+        patcher.set_model_compute_dtype(torch.bfloat16)
+
+        if quantized:
+            load_nvfp4_language_model(language_model, ckpt_dir, mm.unet_offload_device())
+            # meta init leaves the non-persistent rope buffer on meta, rebuild it
+            language_model.model.rotary_emb = type(language_model.model.rotary_emb)(config=llm_config)
+            return ({"patcher": patcher, "module": language_model},)
+
+        ckpt = comfy.utils.load_torch_file(ckpt_path)
+        # remap ckpt because lang model is fused together with lance
+        prefix = "language_model."
+        llm_sd = {k[len(prefix) :]: v for k, v in ckpt.items() if k.startswith(prefix)}
+
+        if low_memory:
+            missing, unexpected = language_model.load_state_dict(llm_sd, strict=False, assign=True)
+            # meta init leaves the non-persistent rope buffer on meta, rebuild it
+            language_model.model.rotary_emb = type(language_model.model.rotary_emb)(config=llm_config)
+        else:
+            missing, unexpected = language_model.load_state_dict(llm_sd, strict=False, assign=patcher.is_dynamic())
+
+        if missing or unexpected:
+            logging.warning(
+                "[Lance Qwen Loader] state_dict mismatch: missing=%d unexpected=%d %s",
+                len(missing),
+                len(unexpected),
+                (missing[:5] + unexpected[:5]),
+            )
+
+        return ({"patcher": patcher, "module": language_model},)
